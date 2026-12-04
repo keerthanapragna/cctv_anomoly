@@ -7,6 +7,8 @@ export const ROLES = Object.freeze({
 })
 
 export const HAZARD_CATEGORIES = Object.freeze([
+  'Fire',
+  'Smoke',
   'Fire / Smoke',
   'Human safety',
   'Fall detection',

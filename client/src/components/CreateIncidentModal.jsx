@@ -4,7 +4,7 @@ import { X, Plus } from 'lucide-react'
 export default function CreateIncidentModal({ isOpen, onClose, onCreate, currentUser }) {
   const [form, setForm] = useState({
     title: '',
-    type: 'Fire / Smoke',
+    type: 'Fire',
     location: '',
     severity: 'High',
     department: currentUser?.department || 'General Campus',
@@ -35,7 +35,7 @@ export default function CreateIncidentModal({ isOpen, onClose, onCreate, current
 
       setForm({
         title: '',
-        type: 'Fire / Smoke',
+        type: 'Fire',
         location: '',
         severity: 'High',
         department: currentUser?.department || 'General Campus',
@@ -117,7 +117,8 @@ export default function CreateIncidentModal({ isOpen, onClose, onCreate, current
                 onChange={(e) => setForm({ ...form, type: e.target.value })}
                 className="w-full rounded-xl border border-slate-200 bg-white px-3 py-2.5 text-sm outline-none focus:border-[#a94064]"
               >
-                <option>Fire / Smoke</option>
+                <option>Fire</option>
+                <option>Smoke</option>
                 <option>Human safety</option>
                 <option>Camera tampering</option>
                 <option>Unauthorized access</option>

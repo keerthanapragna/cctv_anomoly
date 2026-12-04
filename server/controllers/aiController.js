@@ -1,3 +1,4 @@
+import http from 'http'
 import { Incident } from '../models/Incident.js'
 import { Sensor } from '../models/Sensor.js'
 import { User } from '../models/User.js'
@@ -40,12 +41,17 @@ export function broadcastSse(eventType, data) {
 /**
  * Map raw model output / heuristic names to system standard hazard categories
  */
-function mapHazardCategory(rawCategory) {
+function mapHazardCategory(rawCategory, metadata = {}) {
   if (!rawCategory) return 'Human safety'
   const norm = rawCategory.toUpperCase()
   if (norm.includes('FALL')) return 'Fall detection'
   if (norm.includes('DOG')) return 'Dog attack detection'
   if (norm.includes('ALTERCATION') || norm.includes('FIGHT')) return 'Fight detection'
+  if (norm.includes('FIRE') && norm.includes('SMOKE')) {
+    return String(metadata?.hazardType || '').toLowerCase() === 'smoke' ? 'Smoke' : 'Fire'
+  }
+  if (norm.includes('FIRE')) return 'Fire'
+  if (norm.includes('SMOKE')) return 'Smoke'
 
   // Match existing categories
   const matched = HAZARD_CATEGORIES.find(
@@ -55,13 +61,29 @@ function mapHazardCategory(rawCategory) {
 }
 
 /**
- * Assign appropriate severity based on the hazard category
+ * Assign appropriate severity based on the hazard category and safety policy
  */
-function determineSeverity(hazardCategory, explicitSeverity) {
+function determineSeverity(hazardCategory, explicitSeverity, rawCategory, metadata = {}) {
   if (explicitSeverity && Object.values(SEVERITIES).includes(explicitSeverity)) {
     return explicitSeverity
   }
   switch (hazardCategory) {
+    case 'Fire':
+      return SEVERITIES.CRITICAL
+    case 'Smoke':
+      return SEVERITIES.HIGH
+    case 'Fire / Smoke': {
+      // Fire is Critical, Smoke is High per campus emergency response guidelines
+      const hType = String(metadata?.hazardType || '').toLowerCase()
+      const rawLower = String(rawCategory || '').toLowerCase()
+      if (
+        hType === 'smoke' ||
+        (rawLower.includes('smoke') && !rawLower.includes('fire'))
+      ) {
+        return SEVERITIES.HIGH
+      }
+      return SEVERITIES.CRITICAL
+    }
     case 'Fall detection':
       return SEVERITIES.CRITICAL
     case 'Dog attack detection':
@@ -100,19 +122,21 @@ export async function ingestDetection(req, res, next) {
       location: reqLocation,
       metadata,
       snapshotUrl = '',
+      severity: explicitSeverity,
     } = req.body
 
-    const hazardCategory = mapHazardCategory(rawCategory)
-    const severity = determineSeverity(hazardCategory)
+    const hazardCategory = mapHazardCategory(rawCategory, metadata)
+    const severity = determineSeverity(hazardCategory, explicitSeverity, rawCategory, metadata)
     const eventTime = timestamp ? new Date(timestamp) : new Date()
 
     detectionStats.totalReceived += 1
     detectionStats.lastDetectionTime = eventTime
 
     // 2. Incident Deduplication
-    // Check if an active incident for this camera and category was created in the last 45 seconds
+    // Check if an active incident for this camera and category was created in the last 45 seconds.
+    // Note: For 'Fire / Smoke', allow Critical (Fire) to bypass a prior High (Smoke) incident so active flames are never suppressed by earlier smoke.
     const dedupeWindow = new Date(Date.now() - 45 * 1000)
-    const existingActive = await Incident.findOne({
+    const dedupeQuery = {
       'evidenceMetadata.sensorId': cameraId,
       hazardCategory,
       status: {
@@ -124,7 +148,11 @@ export async function ingestDetection(req, res, next) {
         ],
       },
       createdAt: { $gte: dedupeWindow },
-    })
+    }
+    if (hazardCategory === 'Fire / Smoke' && severity === SEVERITIES.CRITICAL) {
+      dedupeQuery.severity = SEVERITIES.CRITICAL
+    }
+    const existingActive = await Incident.findOne(dedupeQuery)
 
     const liveEventData = {
       type: 'hazard_detected',
@@ -270,6 +298,20 @@ export async function ingestDetection(req, res, next) {
       await sensorRecord.save().catch(() => {})
     }
 
+    // Generate unified persistent in-app notification & broadcast to dashboard
+    let notification = null
+    try {
+      const { createNotificationFromIncident } = await import('../services/notificationService.js')
+      notification = await createNotificationFromIncident(newIncident, {
+        cameraId,
+        confidence,
+        rawCategory,
+        metadata,
+      })
+    } catch (notifErr) {
+      console.warn('Notification creation notice:', notifErr.message)
+    }
+
     // Notify dashboard of newly registered incident
     broadcastSse('incident_created', {
       incidentId: newIncident.incidentId,
@@ -279,6 +321,8 @@ export async function ingestDetection(req, res, next) {
       location: newIncident.location,
       status: newIncident.status,
       detectedAt: newIncident.detectedAt,
+      sensorId: cameraId,
+      notificationId: notification?.notificationId || null,
     })
 
     return successResponse(res, {
@@ -364,6 +408,9 @@ export async function getAiStatus(req, res) {
         'Fall detection',
         'Dog attack detection',
         'Fight detection',
+        'Violence detection',
+        'Fire',
+        'Smoke',
       ],
     },
   })
@@ -485,6 +532,66 @@ export async function stopCameraStream(req, res) {
     return errorResponse(res, {
       statusCode: 503,
       message: err.message,
+    })
+  }
+}
+
+/**
+ * Proxy live MJPEG video stream from Python inference service to browser
+ */
+export function proxyVideoFeed(req, res) {
+  const inferenceUrl = env.INFERENCE_SERVICE_URL || 'http://127.0.0.1:8000'
+  const pyFeedUrl = new URL('/video-feed', inferenceUrl)
+
+  const proxyReq = http.get(pyFeedUrl, (pyRes) => {
+    res.writeHead(pyRes.statusCode || 200, {
+      'Content-Type': pyRes.headers['content-type'] || 'multipart/x-mixed-replace; boundary=frame',
+      'Cache-Control': 'no-cache, no-store, must-revalidate',
+      'Pragma': 'no-cache',
+      'Expires': '0',
+      'Connection': 'keep-alive',
+      'Access-Control-Allow-Origin': req.headers.origin || '*',
+      'Access-Control-Allow-Credentials': 'true',
+    })
+
+    pyRes.pipe(res)
+  })
+
+  proxyReq.on('error', (err) => {
+    if (!res.headersSent) {
+      res.status(503).json({
+        success: false,
+        message: `Camera stream offline or unreachable at ${inferenceUrl}. (${err.message})`,
+      })
+    }
+  })
+
+  req.on('close', () => {
+    proxyReq.destroy()
+  })
+}
+
+/**
+ * Fetch latest annotated frame and active hazards JSON from inference service
+ */
+export async function getLatestFrame(req, res) {
+  try {
+    const inferenceUrl = env.INFERENCE_SERVICE_URL || 'http://127.0.0.1:8000'
+    const pyRes = await fetch(`${inferenceUrl}/latest-frame`, {
+      signal: AbortSignal.timeout(2000),
+    })
+    if (!pyRes.ok) {
+      return errorResponse(res, {
+        statusCode: pyRes.status,
+        message: 'Could not fetch latest frame from inference service',
+      })
+    }
+    const data = await pyRes.json()
+    return successResponse(res, { data })
+  } catch (err) {
+    return errorResponse(res, {
+      statusCode: 503,
+      message: `Inference service offline: ${err.message}`,
     })
   }
 }

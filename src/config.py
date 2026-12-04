@@ -38,6 +38,9 @@ def resolve_model_path(model_name: str) -> str:
     local_path = MODELS_DIR / model_name
     if local_path.exists():
         return str(local_path)
+    alt_path = BASE_DIR / model_name
+    if alt_path.exists():
+        return str(alt_path)
     return model_name
 
 
@@ -45,9 +48,29 @@ def resolve_model_path(model_name: str) -> str:
 POSE_MODEL_PATH = resolve_model_path(os.getenv("POSE_MODEL_PATH", "yolo26n-pose.pt"))
 OBJECT_MODEL_PATH = resolve_model_path(os.getenv("OBJECT_MODEL_PATH", "yolo26n.pt"))
 
+# Fire & Smoke Model Configuration
+FIRE_MODEL_PATH = resolve_model_path(os.getenv("FIRE_MODEL_PATH", "fire_smoke_test/best.onnx"))
+FIRE_CONF_THRESHOLD = float(os.getenv("FIRE_CONF_THRESHOLD", "0.40"))
+SMOKE_FAINT_THRESHOLD = float(os.getenv("SMOKE_FAINT_THRESHOLD", "0.28"))
+SMOKE_CONF_THRESHOLD = float(os.getenv("SMOKE_CONF_THRESHOLD", "0.45"))
+FIRE_TEMPORAL_WINDOW = int(os.getenv("FIRE_TEMPORAL_WINDOW", "5"))
+FIRE_REQUIRED_PERSISTENCE = int(os.getenv("FIRE_REQUIRED_PERSISTENCE", "3"))
+FIRE_SMOKE_COOLDOWN = float(os.getenv("FIRE_SMOKE_COOLDOWN", "30.0"))
+ENABLE_FIRE_SMOKE = os.getenv("ENABLE_FIRE_SMOKE", "True").lower() == "true"
+ENABLE_FIRE_SMOKE_DISPATCH = os.getenv("ENABLE_FIRE_SMOKE_DISPATCH", "True").lower() == "true"  # Armed by default for unified in-app notifications
+
+# Violence Detection Model Configuration (Hybrid 3D-ResNet18 + Temporal Transformer)
+VIOLENCE_MODEL_PATH = resolve_model_path(os.getenv("VIOLENCE_MODEL_PATH", "violence_service/resnet_transformer/models/hybrid_model3.pth"))
+VIOLENCE_CONF_THRESHOLD = float(os.getenv("VIOLENCE_CONF_THRESHOLD", "0.65"))
+ENABLE_VIOLENCE = os.getenv("ENABLE_VIOLENCE", "True").lower() == "true"
+VIOLENCE_SAMPLE_INTERVAL = float(os.getenv("VIOLENCE_SAMPLE_INTERVAL", "1.5"))
+VIOLENCE_WINDOW_FRAMES = int(os.getenv("VIOLENCE_WINDOW_FRAMES", "16"))
+VIOLENCE_COOLDOWN = float(os.getenv("VIOLENCE_COOLDOWN", "45.0"))
+
 # Tracking Configuration
 TRACKER_TYPE = os.getenv("TRACKER_TYPE", "bytetrack.yaml")
 TRACK_MAX_INACTIVE_SEC = float(os.getenv("TRACK_MAX_INACTIVE_SEC", "5.0"))
+
 
 # Detection Parameters
 IMG_SIZE = int(os.getenv("IMG_SIZE", "416"))

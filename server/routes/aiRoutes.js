@@ -7,6 +7,8 @@ import {
   triggerScenario,
   startCameraStream,
   stopCameraStream,
+  proxyVideoFeed,
+  getLatestFrame,
 } from '../controllers/aiController.js'
 import { validateBody } from '../middleware/validateMiddleware.js'
 import {
@@ -35,6 +37,10 @@ router.post('/scenario', validateBody(triggerScenarioSchema), triggerScenario)
 // Camera stream control
 router.post('/camera/start', startCameraStream)
 router.post('/camera/stop', stopCameraStream)
+
+// Live Video MJPEG Stream & Latest Frame endpoints
+router.get('/video-feed', proxyVideoFeed)
+router.get('/latest-frame', getLatestFrame)
 
 export default router
 

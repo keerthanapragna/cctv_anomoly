@@ -1,15 +1,25 @@
 import logging
+import threading
 from dataclasses import dataclass
-from typing import Optional, List, Dict
+from typing import Optional, List, Dict, Tuple, Any
 import numpy as np
 try:
     from ultralytics import YOLO
 except ImportError:
     YOLO = None
 
+try:
+    from src.enhanced_fire_smoke_detector import EnhancedFireSmokeDetector
+except ImportError:
+    try:
+        from fire_smoke_test.enhanced_fire_smoke_detector import EnhancedFireSmokeDetector
+    except ImportError:
+        EnhancedFireSmokeDetector = None
+
 import src.config as cfg
 
 logger = logging.getLogger(__name__)
+
 
 
 def box_center(box):
@@ -111,6 +121,8 @@ class Detector:
         self,
         pose_model_path=cfg.POSE_MODEL_PATH,
         object_model_path=cfg.OBJECT_MODEL_PATH,
+        fire_model_path=cfg.FIRE_MODEL_PATH,
+        violence_model_path=cfg.VIOLENCE_MODEL_PATH,
         tracker_type=cfg.TRACKER_TYPE,
     ):
         self.pose_model = self._load_model(pose_model_path, fallback="yolov8n-pose.pt")
@@ -118,6 +130,41 @@ class Detector:
         self.tracker_type = tracker_type
         self.fallback_tracker = FallbackTracker()        # For person tracking
         self.dog_fallback_tracker = FallbackTracker()    # Separate namespace for dog IDs
+        self._fire_lock = threading.Lock()
+
+        # Initialize Enhanced Fire & Smoke Detector once
+        self.fire_smoke_detector = None
+        if cfg.ENABLE_FIRE_SMOKE and EnhancedFireSmokeDetector is not None:
+            try:
+                logger.info("Initializing Fire & Smoke ONNX detector: %s", fire_model_path)
+                self.fire_smoke_detector = EnhancedFireSmokeDetector(
+                    model_path=str(fire_model_path),
+                    conf_fire=cfg.FIRE_CONF_THRESHOLD,
+                    conf_smoke_faint=cfg.SMOKE_FAINT_THRESHOLD,
+                    conf_smoke_confirmed=cfg.SMOKE_CONF_THRESHOLD,
+                    temporal_window=cfg.FIRE_TEMPORAL_WINDOW,
+                    required_persistence=cfg.FIRE_REQUIRED_PERSISTENCE,
+                )
+                logger.info("Fire & Smoke detector initialized successfully.")
+            except Exception as err:
+                logger.warning("Could not initialize Fire & Smoke detector (%s). Pipeline will continue without fire detection.", err)
+                self.fire_smoke_detector = None
+
+        # Initialize Violence Detector (Hybrid 3D-ResNet18 + Temporal Transformer) once
+        self.violence_detector = None
+        if getattr(cfg, "ENABLE_VIOLENCE", True):
+            try:
+                from src.violence_detector import ViolenceDetector
+                logger.info("Initializing Violence Detector: %s", violence_model_path)
+                self.violence_detector = ViolenceDetector(
+                    model_path=str(violence_model_path),
+                    threshold=getattr(cfg, "VIOLENCE_CONF_THRESHOLD", 0.65),
+                )
+                logger.info("Violence detector initialized successfully.")
+            except Exception as err:
+                logger.warning("Could not initialize Violence detector (%s). Pipeline will continue without in-process violence detection.", err)
+                self.violence_detector = None
+
 
     def _load_model(self, model_path, fallback=None):
         if YOLO is None:
@@ -264,3 +311,66 @@ class Detector:
                 )
 
         return detected
+
+    def predict_fire_smoke(
+        self,
+        frame: np.ndarray,
+        enable_temporal: bool = True,
+        enable_spectral_check: bool = True,
+    ) -> Tuple[List[Dict[str, Any]], float]:
+        """
+        Runs fire and smoke detection on the given frame using the singleton EnhancedFireSmokeDetector.
+        Execution is thread-safe and protected by self._fire_lock.
+        Returns:
+            detections (list of dicts): Detected fire/smoke regions with track IDs and confirmation status.
+            inference_ms (float): Inference duration in milliseconds.
+        """
+        if self.fire_smoke_detector is None:
+            return [], 0.0
+
+        with self._fire_lock:
+            try:
+                return self.fire_smoke_detector.predict(
+                    frame,
+                    enable_temporal=enable_temporal,
+                    enable_spectral_check=enable_spectral_check,
+                )
+            except Exception as err:
+                logger.error("Error during fire & smoke inference: %s", err)
+                return [], 0.0
+
+    def predict_violence(
+        self,
+        frames: List[np.ndarray],
+        threshold: Optional[float] = None,
+        camera_id: str = "CAM-01",
+    ) -> Dict[str, Any]:
+        """
+        Runs violence classification on a temporal clip of frames using the
+        ResNet-18 + Transformer video classifier.
+        """
+        if self.violence_detector is None:
+            return {
+                "status": "unavailable",
+                "camera_id": camera_id,
+                "raw_logit": 0.0,
+                "violence_prob": 0.0,
+                "non_violence_prob": 1.0,
+                "uncertainty_score": 0.0,
+                "is_violent": False,
+                "preliminary_result": "non_violent",
+                "severity_assessment": "No apparent violence detected",
+                "response_priority": "None",
+                "requires_human_review": False,
+                "qualifies_as_incident": False,
+                "policy_explanation": "Violence detector not loaded.",
+                "processing_time_ms": 0.0,
+            }
+
+        return self.violence_detector.predict_sequence(
+            frames=frames,
+            threshold=threshold,
+            camera_id=camera_id,
+        )
+
+

@@ -164,19 +164,48 @@ export const analyticsAPI = {
 export const aiAPI = {
   getStatus: () => apiFetch('/ai/status'),
   createEventSource: () => new EventSource(`${API_BASE_URL}/ai/stream`),
+  getVideoFeedUrl: () => {
+    if (typeof window !== 'undefined' && (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1')) {
+      return 'http://127.0.0.1:8000/video-feed'
+    }
+    return `${API_BASE_URL}/ai/video-feed`
+  },
+  getLatestFrame: () => apiFetch('/ai/latest-frame'),
   inferImage: (imageB64, cameraId = 'CAM-01') =>
     apiFetch('/ai/infer-image', {
       method: 'POST',
       body: JSON.stringify({ image: imageB64, cameraId }),
     }),
-  startCamera: () =>
-    apiFetch('/ai/camera/start', {
-      method: 'POST',
-    }),
-  stopCamera: () =>
-    apiFetch('/ai/camera/stop', {
-      method: 'POST',
-    }),
+  startCamera: async () => {
+    try {
+      return await apiFetch('/ai/camera/start', { method: 'POST' })
+    } catch {
+      try {
+        const res = await fetch('http://127.0.0.1:8000/start-camera', { method: 'POST' })
+        return await res.json()
+      } catch (subErr) {
+        throw new Error(
+          `AI Inference service unavailable. Please ensure 'python src/inference_service.py' is running.`,
+          { cause: subErr }
+        )
+      }
+    }
+  },
+  stopCamera: async () => {
+    try {
+      return await apiFetch('/ai/camera/stop', { method: 'POST' })
+    } catch {
+      try {
+        const res = await fetch('http://127.0.0.1:8000/stop-camera', { method: 'POST' })
+        return await res.json()
+      } catch (subErr) {
+        throw new Error(
+          `AI Inference service unavailable. Please ensure 'python src/inference_service.py' is running.`,
+          { cause: subErr }
+        )
+      }
+    }
+  },
   triggerTestScenario: async (scenarioId, cameraId = 'CAM-12') => {
     try {
       return await apiFetch('/ai/scenario', {
@@ -194,7 +223,8 @@ export const aiAPI = {
         return await res.json()
       } catch (subErr) {
         throw new Error(
-          `AI Inference service unavailable. Please ensure 'python src/inference_service.py' is running. (${err.message})`
+          `AI Inference service unavailable. Please ensure 'python src/inference_service.py' is running. (${err.message})`,
+          { cause: subErr }
         )
       }
     }
@@ -237,5 +267,26 @@ export const violenceAPI = {
     }),
   getCctvStatus: () => apiFetch('/violence/cctv/status'),
 }
+
+export const notificationAPI = {
+  list: (params = {}) => {
+    const queryString = new URLSearchParams(params).toString()
+    return apiFetch(`/notifications${queryString ? `?${queryString}` : ''}`)
+  },
+  getUnreadCount: () => apiFetch('/notifications/unread-count'),
+  markAsRead: (id) =>
+    apiFetch(`/notifications/${id}/read`, {
+      method: 'PATCH',
+    }),
+  markAllAsRead: () =>
+    apiFetch('/notifications/read-all', {
+      method: 'PATCH',
+    }),
+  delete: (id) =>
+    apiFetch(`/notifications/${id}`, {
+      method: 'DELETE',
+    }),
+}
+
 
 

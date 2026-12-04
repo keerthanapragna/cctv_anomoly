@@ -105,5 +105,55 @@ describe('AI Hazard Ingestion & Validation Suite', () => {
     assert.ok(HAZARD_CATEGORIES.includes('Fall detection'), 'Must include Fall detection')
     assert.ok(HAZARD_CATEGORIES.includes('Dog attack detection'), 'Must include Dog attack detection')
     assert.ok(HAZARD_CATEGORIES.includes('Fight detection'), 'Must include Fight detection')
+    assert.ok(HAZARD_CATEGORIES.includes('Fire'), 'Must include Fire')
+    assert.ok(HAZARD_CATEGORIES.includes('Smoke'), 'Must include Smoke')
+  })
+
+  it('validates genuine fire detection payload with severity and metadata', () => {
+    const payload = {
+      category: 'Fire',
+      severity: 'Critical',
+      confidence: 0.89,
+      cameraId: 'CAM-FIRE-01',
+      details: 'Fire hazard confirmed on camera CAM-FIRE-01 (confidence 0.89, track #1)',
+      metadata: {
+        hazardType: 'fire',
+        trackId: 1,
+        boundingBox: [100.5, 120.0, 250.2, 310.8],
+        subtype: 'standard',
+        persistence: 1,
+        evaluationMode: false,
+      },
+    }
+    const result = aiDetectionSchema.safeParse(payload)
+    assert.equal(result.success, true)
+    assert.equal(result.data.category, 'Fire')
+    assert.equal(result.data.severity, 'Critical')
+    assert.equal(result.data.confidence, 0.89)
+    assert.equal(result.data.metadata.hazardType, 'fire')
+    assert.equal(result.data.metadata.trackId, 1)
+  })
+
+  it('validates genuine smoke detection payload with High severity', () => {
+    const payload = {
+      category: 'Smoke',
+      severity: 'High',
+      confidence: 0.62,
+      cameraId: 'CAM-SMOKE-02',
+      details: 'Smoke hazard confirmed on camera CAM-SMOKE-02 (confidence 0.62, persistence 3 frames)',
+      metadata: {
+        hazardType: 'smoke',
+        trackId: 2,
+        boundingBox: [50.0, 60.0, 180.0, 220.0],
+        persistence: 3,
+        evaluationMode: false,
+      },
+    }
+    const result = aiDetectionSchema.safeParse(payload)
+    assert.equal(result.success, true)
+    assert.equal(result.data.severity, 'High')
+    assert.equal(result.data.metadata.hazardType, 'smoke')
+    assert.equal(result.data.metadata.persistence, 3)
   })
 })
+

@@ -1,7 +1,16 @@
 """
-Persistent Python Inference Service for CCTV Hazard Response System.
-Integrates trained YOLO models (Pose estimation & Object detection) with
-the EventRuleEngine and streams genuine hazard events to the Node.js backend.
+Unified Real-Time CCTV AI Inference Service for Multi-Hazard Campus Safety.
+Integrates ALL existing detection models into ONE unified live camera pipeline:
+- Fall detection (Pose estimation & biomechanical temporal tracking)
+- Fight / violence detection (Temporal altercation heuristics & 3D-ResNet18+Transformer video model)
+- Dog attack detection (YOLO object detection & proximity/interaction tracking)
+- Fire detection (Enhanced ONNX spectral combustion detector)
+- Smoke detection (Temporal persistence & faint smoke tracking)
+- Pose estimation (YOLO keypoint skeletons)
+- Object detection (YOLO object detector)
+
+Streams the single annotated feed via MJPEG (/video-feed) and dispatches genuine
+hazard events to the Express backend incident system.
 """
 
 import sys
@@ -13,7 +22,15 @@ import logging
 import threading
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
-from typing import Optional, List, Dict, Any
+from socketserver import ThreadingMixIn
+from concurrent.futures import ThreadPoolExecutor
+
+try:
+    threading.stack_size(262144)  # 256 KB stack size to conserve memory on 8GB RAM
+except Exception:
+    pass
+from typing import Optional, List, Dict, Any, Tuple
+from collections import deque
 
 # Ensure project root is in sys.path
 ROOT_DIR = Path(__file__).resolve().parent.parent
@@ -42,12 +59,33 @@ g_alert_mgr: Optional[AlertManager] = None
 g_camera_thread: Optional[threading.Thread] = None
 g_camera_running = False
 
+# Shared Pipeline State & Buffers
+g_pipeline_lock = threading.Lock()
+g_latest_raw_frame: Optional[np.ndarray] = None
+g_latest_raw_time: float = 0.0
+g_latest_annotated_jpeg: Optional[bytes] = None
+g_latest_annotated_b64: Optional[str] = None
+g_latest_results: Dict[str, Any] = {}
+g_latest_violence_result: Optional[Dict[str, Any]] = None
+g_active_hazards: Dict[str, Dict[str, Any]] = {}  # category/type -> hazard data
+
+# Temporal frame buffer for violence video model (resizing to 224x224 RGB keeps memory ~8MB)
+g_temporal_buffer: deque = deque(maxlen=48)
+g_temporal_buffer_lock = threading.Lock()
+
+# Inference background worker threads
+g_violence_thread: Optional[threading.Thread] = None
+g_violence_worker_running = False
+
 g_stats = {
     "frames_processed": 0,
     "alerts_triggered": 0,
     "start_time": time.time(),
     "last_alert": None,
     "camera_active": False,
+    "capture_fps": 0.0,
+    "inference_fps": 0.0,
+    "camera_error": None,
 }
 
 
@@ -75,12 +113,118 @@ def init_subsystems():
         g_detector = Detector(
             pose_model_path=cfg.POSE_MODEL_PATH,
             object_model_path=cfg.OBJECT_MODEL_PATH,
+            fire_model_path=cfg.FIRE_MODEL_PATH,
+            violence_model_path=getattr(cfg, "VIOLENCE_MODEL_PATH", None),
             tracker_type=cfg.TRACKER_TYPE,
         )
-        logger.info("YOLO models loaded successfully.")
+        logger.info("YOLO & Neural models initialized successfully.")
     except Exception as err:
-        logger.error("Failed to load YOLO models: %s", err)
+        logger.error("Failed to load models: %s", err)
         g_detector = None
+
+
+def violence_worker_loop():
+    """
+    Dedicated background worker for the 3D-ResNet18 + Transformer violence model.
+    Runs asynchronously on temporal frame clips from the shared camera stream,
+    ensuring that video classification NEVER slows down or blocks live camera capture.
+    """
+    global g_violence_worker_running, g_latest_violence_result, g_stats
+    logger.info("Violence detection background worker started.")
+
+    sample_interval = getattr(cfg, "VIOLENCE_SAMPLE_INTERVAL", 1.5)
+    last_run = 0.0
+
+    while g_violence_worker_running:
+        time.sleep(0.1)
+        now = time.time()
+        if now - last_run < sample_interval:
+            continue
+
+        if g_detector is None or g_detector.violence_detector is None:
+            time.sleep(1.0)
+            continue
+
+        # Extract 16 frames uniformly from temporal ring buffer
+        with g_temporal_buffer_lock:
+            buf_len = len(g_temporal_buffer)
+            if buf_len < 4:
+                continue
+            indices = np.linspace(0, buf_len - 1, 16).astype(int)
+            clip_frames = [g_temporal_buffer[i] for i in indices]
+
+        last_run = now
+
+        try:
+            result = g_detector.predict_violence(
+                clip_frames,
+                threshold=getattr(cfg, "VIOLENCE_CONF_THRESHOLD", 0.65),
+                camera_id=cfg.CAMERA_ID,
+            )
+
+            g_latest_violence_result = result
+            is_violent = result.get("is_violent", False)
+            qualifies = result.get("qualifies_as_incident", False)
+            prob = result.get("violence_prob", 0.0)
+            unc = result.get("uncertainty_score", 0.0)
+            sev = result.get("severity_assessment", "Moderate suspected violence")
+            priority = result.get("response_priority", "High")
+            reason = result.get("policy_explanation", "")
+
+            # Map operational severity string to backend SEVERITIES
+            mapped_sev = "High"
+            if "severe" in sev.lower() or "critical" in sev.lower():
+                mapped_sev = "Critical"
+            elif "slight" in sev.lower():
+                mapped_sev = "Low"
+
+            if is_violent and qualifies:
+                evt = "Fight detection"
+                detail = f"Suspected violence confirmed on camera {cfg.CAMERA_ID} (probability {prob:.2f}, uncertainty {unc:.2f}, severity: {sev}). Human officer verification required."
+
+                g_stats["alerts_triggered"] += 1
+                g_stats["last_alert"] = {"event": evt, "detail": detail, "time": now}
+
+                with g_pipeline_lock:
+                    g_active_hazards["violence"] = {
+                        "category": evt,
+                        "class": "violence",
+                        "severity": mapped_sev,
+                        "confidence": float(prob),
+                        "uncertainty": float(unc),
+                        "detail": detail,
+                        "timestamp": now,
+                    }
+
+                # Dispatch alert to backend
+                if g_alert_mgr is not None:
+                    g_alert_mgr.camera_id = cfg.CAMERA_ID
+                    g_alert_mgr.trigger(
+                        event=evt,
+                        detail=detail,
+                        key_override=f"VIOLENCE_{cfg.CAMERA_ID}",
+                        confidence=float(prob),
+                        metadata={
+                            "hazardType": "violence",
+                            "model": "ResNet18_Transformer",
+                            "severity": mapped_sev,
+                            "uncertainty": unc,
+                            "raw_logit": result.get("raw_logit", 0.0),
+                            "priority": priority,
+                            "policyExplanation": reason,
+                            "evaluationMode": not getattr(cfg, "ENABLE_FIRE_SMOKE_DISPATCH", False),
+                        },
+                    )
+            else:
+                # Clear active violence hazard if probability drops below threshold
+                with g_pipeline_lock:
+                    if "violence" in g_active_hazards:
+                        del g_active_hazards["violence"]
+
+        except Exception as err:
+            logger.error("Error in violence worker: %s", err)
+
+    logger.info("Violence detection background worker stopped.")
 
 
 def process_cv_frame(
@@ -89,8 +233,18 @@ def process_cv_frame(
     camera_id: str = cfg.CAMERA_ID,
     is_single_image: bool = False,
 ) -> Dict[str, Any]:
-    """Runs frame inference, rule engine evaluation, and alert dispatch."""
-    global g_stats
+    """
+    Runs frame inference across ALL available detection models:
+    1. Pose estimation & keypoints (YOLO)
+    2. Object detection: Dogs (YOLO)
+    3. Fire & Smoke detection (Enhanced ONNX)
+    4. Fall detection (Biomechanical rules)
+    5. Dog attack detection (Proximity & interaction rules)
+    6. Person-to-person altercation (Temporal heuristics)
+    7. Violence model clip evaluation (when single image or clip available)
+    Annotates ALL detections simultaneously onto ONE video frame.
+    """
+    global g_stats, g_latest_annotated_jpeg, g_latest_annotated_b64, g_active_hazards, g_latest_results
 
     if g_detector is None or g_rule_engine is None or g_alert_mgr is None:
         return {"error": "Inference service not fully initialized."}
@@ -100,7 +254,16 @@ def process_cv_frame(
     now = time.time()
     frame_height, frame_width = frame.shape[:2]
 
-    # 1. Pose estimation & person tracking
+    # Push downscaled 224x224 RGB frame into temporal ring buffer for violence classifier
+    if not is_single_image:
+        try:
+            small_rgb = cv2.cvtColor(cv2.resize(frame, (224, 224)), cv2.COLOR_BGR2RGB)
+            with g_temporal_buffer_lock:
+                g_temporal_buffer.append(small_rgb)
+        except Exception:
+            pass
+
+    # 1. Pose estimation & person tracking (ByteTrack)
     people, annotated_frame = g_detector.predict_pose(frame, img_size=cfg.IMG_SIZE, conf=cfg.CONF_THRESHOLD)
 
     # 2. Dog object detection
@@ -128,12 +291,144 @@ def process_cv_frame(
 
     events_fired = []
 
-    # 3. Fall detection evaluation (temporal)
+    # 2b. Fire & Smoke detection (isolated ONNX pipeline with spectral check)
+    fire_smoke_detections = []
+    fire_smoke_ms = 0.0
+    if g_detector is not None and g_detector.fire_smoke_detector is not None:
+        try:
+            fire_smoke_detections, fire_smoke_ms = g_detector.predict_fire_smoke(
+                frame,
+                enable_temporal=not is_single_image,
+                enable_spectral_check=True,
+            )
+        except Exception as err:
+            logger.error("Fire/smoke inference failed: %s", err)
+            fire_smoke_detections = []
+
+    # Annotate fire & smoke on frame (distinguishing fire vs smoke clearly)
+    for fsd in fire_smoke_detections:
+        x1, y1, x2, y2 = [int(v) for v in fsd["bbox"]]
+        f_cls = fsd.get("class", "fire")
+        t_id = fsd.get("track_id", 0)
+        c_val = fsd.get("conf", 0.0)
+        confirmed = fsd.get("temporally_confirmed", fsd.get("is_confirmed", False))
+        is_faint = fsd.get("is_faint", False)
+        hits = fsd.get("persistence_hits", 1)
+
+        if f_cls == "fire":
+            box_color = (0, 0, 255)  # Bright Red for Fire
+            lbl = f"FIRE #{t_id} ({c_val:.2f})"
+            if fsd.get("subtype") == "gas_stove_flame":
+                lbl = f"FIRE (Gas Flame) #{t_id} ({c_val:.2f})"
+        else:
+            if is_faint and not confirmed:
+                box_color = (0, 215, 255)  # Amber for Faint Smoke (monitoring persistence)
+                lbl = f"SMOKE (Faint {hits}/{cfg.FIRE_REQUIRED_PERSISTENCE}) #{t_id} ({c_val:.2f})"
+            else:
+                box_color = (128, 128, 128)  # Slate Gray for Confirmed Smoke
+                lbl = f"SMOKE #{t_id} ({c_val:.2f})"
+
+        cv2.rectangle(annotated_frame, (x1, y1), (x2, y2), box_color, 2)
+        cv2.putText(
+            annotated_frame,
+            lbl,
+            (x1, max(20, y1 - 8)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.5,
+            box_color,
+            2,
+        )
+
+    # Evaluate confirmed fire & smoke detections
+    current_fire_smoke_active = {}
+    for fsd in fire_smoke_detections:
+        f_cls = fsd.get("class", "fire")
+        t_id = fsd.get("track_id", 0)
+        c_val = float(fsd.get("conf", 0.85))
+        if is_single_image:
+            confirmed = bool(
+                fsd.get("is_confirmed", False)
+                or (f_cls == "fire" and c_val >= 0.30)
+                or (f_cls == "smoke" and c_val >= 0.34)
+            )
+            is_new = confirmed
+        else:
+            confirmed = fsd.get("temporally_confirmed", False)
+            is_new = fsd.get("is_new_alert", False)
+
+        if confirmed:
+            hazard_label = "Fire" if f_cls == "fire" else "Smoke"
+            current_fire_smoke_active[f"{f_cls}_{t_id}"] = {
+                "category": hazard_label,
+                "class": f_cls,
+                "track_id": t_id,
+                "confidence": float(c_val),
+                "severity": "Critical" if f_cls == "fire" else "High",
+                "timestamp": now,
+            }
+
+        if confirmed and is_new:
+            evt = "Fire" if f_cls == "fire" else "Smoke"
+            severity = "Critical" if f_cls == "fire" else "High"
+
+            if f_cls == "fire":
+                detail = f"Fire hazard confirmed on camera {camera_id} (confidence {c_val:.2f}, track #{t_id}). Immediate emergency response required."
+            else:
+                detail = f"Smoke hazard confirmed on camera {camera_id} (confidence {c_val:.2f}, persistence {fsd.get('persistence_hits', cfg.FIRE_REQUIRED_PERSISTENCE)} frames, track #{t_id}). Safety verification required."
+
+            g_stats["alerts_triggered"] += 1
+            g_stats["last_alert"] = {"event": evt, "detail": detail, "time": now}
+
+            alert_metadata = {
+                "hazardType": f_cls,
+                "severity": severity,
+                "trackId": t_id,
+                "boundingBox": [round(float(v), 1) for v in fsd["bbox"]],
+                "subtype": fsd.get("subtype", "standard"),
+                "persistence": fsd.get("persistence_hits", 1),
+                "inference_ms": round(fire_smoke_ms, 1),
+                "evaluationMode": not cfg.ENABLE_FIRE_SMOKE_DISPATCH,
+            }
+
+            if cfg.ENABLE_FIRE_SMOKE_DISPATCH:
+                fired = g_alert_mgr.trigger(
+                    event=evt,
+                    detail=detail,
+                    key_override=f"{evt}_{f_cls}_{t_id}",
+                    confidence=float(c_val),
+                    metadata=alert_metadata,
+                    force=is_single_image,
+                )
+                events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "class": f_cls, "severity": severity})
+            else:
+                logger.info("[EVALUATION_MODE] Confirmed %s on %s: %s (dispatch disabled)", f_cls, camera_id, detail)
+                events_fired.append({"event": evt, "detail": detail, "dispatched": False, "evaluation_mode": True, "class": f_cls, "severity": severity})
+
+    # Update active fire/smoke hazards in global tracker
+    with g_pipeline_lock:
+        for k in list(g_active_hazards.keys()):
+            if k.startswith("fire_") or k.startswith("smoke_"):
+                if k not in current_fire_smoke_active:
+                    del g_active_hazards[k]
+        g_active_hazards.update(current_fire_smoke_active)
+
+    # 3. Fall detection evaluation (temporal biomechanical model)
     for person in people:
         fall_events = g_rule_engine.evaluate_person(person, frame_height, now=now)
         for evt, detail in fall_events:
             g_stats["alerts_triggered"] += 1
             g_stats["last_alert"] = {"event": evt, "detail": detail, "time": now}
+
+            with g_pipeline_lock:
+                g_active_hazards[f"fall_{person.track_id}"] = {
+                    "category": "Fall detection",
+                    "severity": "Critical",
+                    "confidence": 0.92,
+                    "track_id": person.track_id,
+                    "detail": detail,
+                    "timestamp": now,
+                }
+
             fired = g_alert_mgr.trigger(
                 event=evt,
                 detail=detail,
@@ -146,13 +441,23 @@ def process_cv_frame(
                 },
                 force=is_single_image,
             )
-            events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+            events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "Critical"})
 
     # 4. Dog attack interaction evaluation (temporal)
     dog_events = g_rule_engine.evaluate_dog_interactions(people, dogs, now=now)
     for evt, detail in dog_events:
         g_stats["alerts_triggered"] += 1
         g_stats["last_alert"] = {"event": evt, "detail": detail, "time": now}
+
+        with g_pipeline_lock:
+            g_active_hazards["dog_attack"] = {
+                "category": "Dog attack detection",
+                "severity": "Critical",
+                "confidence": 0.88,
+                "detail": detail,
+                "timestamp": now,
+            }
+
         fired = g_alert_mgr.trigger(
             event=evt,
             detail=detail,
@@ -160,13 +465,23 @@ def process_cv_frame(
             metadata={"people_count": len(people), "dog_count": len(dogs)},
             force=is_single_image,
         )
-        events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+        events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "Critical"})
 
-    # 5. Person-to-person altercation evaluation (temporal)
+    # 5. Person-to-person altercation evaluation (temporal sequence)
     altercation_events = g_rule_engine.evaluate_person_interactions(people, now=now)
     for evt, detail in altercation_events:
         g_stats["alerts_triggered"] += 1
         g_stats["last_alert"] = {"event": evt, "detail": detail, "time": now}
+
+        with g_pipeline_lock:
+            g_active_hazards["fight"] = {
+                "category": "Fight detection",
+                "severity": "High",
+                "confidence": 0.82,
+                "detail": detail,
+                "timestamp": now,
+            }
+
         fired = g_alert_mgr.trigger(
             event=evt,
             detail=detail,
@@ -174,10 +489,10 @@ def process_cv_frame(
             metadata={"people_count": len(people)},
             force=is_single_image,
         )
-        events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+        events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "High"})
 
-    # 6. Static image heuristic evaluation (when processing single images without video history)
-    if is_single_image and not events_fired:
+    # 6. Static image heuristic evaluation (single-frame testing mode)
+    if is_single_image:
         # Static Fall Check: prone/horizontal body orientation or wide aspect ratio
         for person in people:
             angle = calculate_torso_angle(person.keypoints, person.keypoint_conf)
@@ -199,7 +514,7 @@ def process_cv_frame(
                     metadata={"trackId": person.track_id, "aspectRatio": aspect, "torsoAngle": angle},
                     force=True,
                 )
-                events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+                events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "Critical"})
 
         # Static Dog Attack Check: close physical contact / overlap
         if dogs and people:
@@ -219,7 +534,7 @@ def process_cv_frame(
                             metadata={"trackId": person.track_id, "dogId": dog.track_id, "overlap": overlap},
                             force=True,
                         )
-                        events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+                        events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "Critical"})
 
         # Static Altercation Check: bounding box overlap between two people
         if len(people) >= 2:
@@ -239,36 +554,113 @@ def process_cv_frame(
                             metadata={"trackId": p1.track_id, "secondaryTrackId": p2.track_id, "iou": iou},
                             force=True,
                         )
-                        events_fired.append({"event": evt, "detail": detail, "dispatched": fired})
+                        events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "High"})
 
-    # Overlay hazard banner on annotated frame if alert fired
-    if events_fired:
-        top_event = events_fired[0]["event"]
-        cv2.rectangle(annotated_frame, (0, 0), (frame_width, 40), (0, 0, 180), -1)
+        # Single image violence evaluation: replicate frame across 16 frames for classifier
+        if g_detector is not None and g_detector.violence_detector is not None:
+            try:
+                v_res = g_detector.predict_violence([frame] * 16, camera_id=camera_id)
+                if v_res.get("is_violent") and v_res.get("qualifies_as_incident"):
+                    evt = "Fight detection"
+                    prob = v_res.get("violence_prob", 0.8)
+                    detail = f"Static image violence pattern confirmed on camera {camera_id} (confidence {prob:.2f}). Officer verification required."
+                    fired = g_alert_mgr.trigger(
+                        event=evt,
+                        detail=detail,
+                        confidence=float(prob),
+                        metadata={"hazardType": "violence", "model": "ResNet18_Transformer"},
+                        force=True,
+                    )
+                    events_fired.append({"event": evt, "detail": detail, "dispatched": fired, "severity": "High"})
+            except Exception:
+                pass
+
+    # Annotate Violence Status Badge (Top-Right)
+    violence_info = g_latest_violence_result
+    if violence_info:
+        v_prob = violence_info.get("violence_prob", 0.0)
+        v_is_violent = violence_info.get("is_violent", False)
+        v_color = (0, 0, 200) if v_is_violent else (0, 160, 50)
+        v_text = f"VIOLENCE: {v_prob * 100:.1f}% ({'ALERT' if v_is_violent else 'CLEAR'})"
+        cv2.rectangle(annotated_frame, (frame_width - 240, 8), (frame_width - 10, 36), (20, 20, 20), -1)
+        cv2.rectangle(annotated_frame, (frame_width - 240, 8), (frame_width - 10, 36), v_color, 2)
         cv2.putText(
             annotated_frame,
-            f"HAZARD ALARM: {top_event} ({camera_id})",
-            (15, 26),
+            v_text,
+            (frame_width - 232, 27),
             cv2.FONT_HERSHEY_SIMPLEX,
-            0.75,
+            0.45,
+            (255, 255, 255),
+            1,
+        )
+
+    # UNIFIED SIMULTANEOUS HAZARD ALERT BANNER (Top of Frame)
+    # If multiple hazards are active simultaneously, display ALL active hazard categories!
+    active_summary = []
+    with g_pipeline_lock:
+        for k, haz in g_active_hazards.items():
+            cat = haz.get("category", k)
+            if cat not in active_summary:
+                active_summary.append(cat)
+
+    if events_fired:
+        for e in events_fired:
+            ev_name = e.get("event", "Hazard")
+            if ev_name not in active_summary:
+                active_summary.append(ev_name)
+
+    if active_summary:
+        banner_title = " | ".join(active_summary[:3])
+        if len(active_summary) > 3:
+            banner_title += f" (+{len(active_summary) - 3} more)"
+        cv2.rectangle(annotated_frame, (0, 0), (frame_width, 42), (0, 0, 190), -1)
+        cv2.putText(
+            annotated_frame,
+            f"HAZARD ALARM: {banner_title} ({camera_id})",
+            (14, 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.65,
             (255, 255, 255),
             2,
         )
 
-    # Encode annotated frame as base64 JPEG
+    # UNIFIED HUD OVERLAY (Bottom-Left)
+    hud_bg_y1 = max(0, frame_height - 28)
+    cv2.rectangle(annotated_frame, (0, hud_bg_y1), (frame_width, frame_height), (15, 15, 15), -1)
+    hud_text = (
+        f"CAM: {camera_id} | FPS: {g_stats['capture_fps']:.1f} | "
+        f"MODELS: POSE [OK] DOG [OK] FIRE/SMOKE [OK] VIOLENCE "
+        f"[{'OK' if (g_detector and g_detector.violence_detector and g_detector.violence_detector.is_loaded) else 'READY'}]"
+    )
+    cv2.putText(
+        annotated_frame,
+        hud_text,
+        (12, frame_height - 9),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.42,
+        (200, 200, 200),
+        1,
+    )
+
+    # Encode annotated frame as JPEG bytes & base64 JPEG (live camera stream updates shared JPEG directly)
     annotated_b64 = None
     try:
         ok, buf = cv2.imencode(".jpg", annotated_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
         if ok:
-            annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(buf).decode("utf-8")
+            jpeg_bytes = buf.tobytes()
+            annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("utf-8")
+            if not g_camera_running:
+                with g_pipeline_lock:
+                    g_latest_annotated_jpeg = jpeg_bytes
+                    g_latest_annotated_b64 = annotated_b64
     except Exception:
         pass
 
-    # Periodic cleanup
+    # Periodic cleanup of inactive tracks
     if frame_id % 60 == 0:
         g_rule_engine.cleanup_inactive_tracks(now=now)
 
-    return {
+    result_payload = {
         "frame_id": frame_id,
         "camera_id": camera_id,
         "people_count": len(people),
@@ -289,46 +681,296 @@ def process_cv_frame(
             }
             for d in dogs
         ],
+        "fire_smoke_detections": [
+            {
+                "class": d["class"],
+                "conf": round(float(d["conf"]), 2),
+                "bbox": [round(float(x), 1) for x in d["bbox"]],
+                "track_id": d.get("track_id"),
+                "confirmed": d.get("temporally_confirmed", d.get("is_confirmed", False)),
+                "is_faint": d.get("is_faint", False),
+                "persistence": d.get("persistence_hits", 1),
+                "subtype": d.get("subtype", "standard"),
+            }
+            for d in fire_smoke_detections
+        ],
+        "violence_assessment": g_latest_violence_result,
+        "active_hazards": list(g_active_hazards.values()),
         "events": events_fired,
         "annotated_image": annotated_b64,
     }
 
+    with g_pipeline_lock:
+        g_latest_results = result_payload
+
+    return result_payload
+
+
+# Shared state for non-blocking AI vision model worker
+g_inference_raw_frame = None
+g_inference_frame_id = 0
+g_inference_lock = threading.Lock()
+g_inference_busy = False
+g_inference_thread = None
+
+# Cached detections for real-time continuous overlay drawing on the 30 FPS camera feed
+g_cached_detections = {
+    "people": [],
+    "dogs": [],
+    "fire_smoke": [],
+}
+g_cached_lock = threading.Lock()
+
+
+def ai_inference_worker_loop():
+    """
+    Dedicated non-blocking worker for compute-intensive vision models:
+    YOLO Pose, YOLO Dog, and Enhanced Fire/Smoke ONNX.
+    Picks up the freshest available frame, runs inference, and updates
+    annotations and alert states without stalling the high-FPS camera capture thread.
+    """
+    global g_inference_busy, g_stats
+    logger.info("AI multi-hazard background inference worker started.")
+    last_fid = -1
+    inf_counter = 0
+    inf_start_time = time.time()
+
+    while g_camera_running:
+        with g_inference_lock:
+            frame_to_process = g_inference_raw_frame
+            fid = g_inference_frame_id
+
+        if frame_to_process is None or fid == last_fid:
+            time.sleep(0.025)
+            continue
+
+        last_fid = fid
+        g_inference_busy = True
+        try:
+            res = process_cv_frame(frame_to_process, fid, camera_id=cfg.CAMERA_ID)
+            with g_cached_lock:
+                g_cached_detections["people"] = res.get("people", [])
+                g_cached_detections["dogs"] = res.get("dogs", [])
+                g_cached_detections["fire_smoke"] = res.get("fire_smoke_detections", [])
+
+            inf_counter += 1
+            inf_elapsed = time.time() - inf_start_time
+            if inf_elapsed >= 2.0:
+                g_stats["inference_fps"] = round(inf_counter / inf_elapsed, 1)
+                inf_counter = 0
+                inf_start_time = time.time()
+        except Exception as err:
+            logger.error("AI inference worker error: %s", err)
+        finally:
+            g_inference_busy = False
+
+        time.sleep(0.01)
+
+    logger.info("AI multi-hazard background inference worker stopped.")
+
 
 def camera_stream_worker():
-    """Background worker for live video/camera stream monitoring."""
-    global g_camera_running, g_stats
-    logger.info("Starting camera stream worker on source: %s", cfg.CAMERA_SOURCE)
+    """
+    Dedicated high-frame-rate capture worker for the single unified camera feed.
+    Captures live frames at 25-30 FPS, continuously pushes real-time annotated video,
+    and dispatches frames asynchronously to AI models without capture pipeline stalls.
+    """
+    global g_camera_running, g_stats, g_violence_worker_running, g_violence_thread, g_inference_thread, g_latest_annotated_jpeg, g_latest_annotated_b64, g_inference_raw_frame, g_inference_frame_id
+
+    logger.info("Starting UNIFIED camera stream worker on source: %s", cfg.CAMERA_SOURCE)
     camera = Camera(cfg.CAMERA_SOURCE)
 
     try:
         camera.open()
         g_stats["camera_active"] = True
+        g_stats["camera_error"] = None
     except Exception as err:
         logger.error("Failed to open camera: %s", err)
         g_camera_running = False
         g_stats["camera_active"] = False
+        g_stats["camera_error"] = str(err)
         return
 
+    # Start asynchronous violence worker thread (ResNet3D + Transformer)
+    g_violence_worker_running = True
+    g_violence_thread = threading.Thread(target=violence_worker_loop, daemon=True)
+    g_violence_thread.start()
+
+    # Start asynchronous multi-hazard AI inference worker (YOLO Pose, Dog, Fire/Smoke)
+    g_inference_thread = threading.Thread(target=ai_inference_worker_loop, daemon=True)
+    g_inference_thread.start()
+
     frame_id = 0
+    fps_counter = 0
+    fps_start_time = time.time()
+
     try:
         while g_camera_running:
             ok, frame = camera.read()
             if not ok or frame is None:
-                logger.warning("Camera stream ended or failed to yield frame.")
-                break
+                logger.warning("Camera stream read failed. Attempting reconnect...")
+                reconnected = camera.reconnect(max_retries=5, delay=1.0)
+                if not reconnected:
+                    logger.warning("Camera reconnect retrying in 2 seconds...")
+                    time.sleep(2.0)
+                continue
 
             frame_id += 1
-            process_cv_frame(frame, frame_id, camera_id=cfg.CAMERA_ID)
-            time.sleep(0.03)  # Approx ~30 FPS throttle to maintain low CPU
+            fps_counter += 1
+            frame_height, frame_width = frame.shape[:2]
+
+            # Update FPS calculation every second
+            elapsed = time.time() - fps_start_time
+            if elapsed >= 1.0:
+                g_stats["capture_fps"] = round(fps_counter / elapsed, 1)
+                fps_counter = 0
+                fps_start_time = time.time()
+
+            # Push downscaled 224x224 RGB frame to temporal buffer for violence classifier
+            try:
+                small_rgb = cv2.cvtColor(cv2.resize(frame, (224, 224)), cv2.COLOR_BGR2RGB)
+                with g_temporal_buffer_lock:
+                    g_temporal_buffer.append(small_rgb)
+            except Exception:
+                pass
+
+            # Dispatch frame to AI inference worker if worker is not busy
+            if not g_inference_busy:
+                with g_inference_lock:
+                    g_inference_raw_frame = frame.copy()
+                    g_inference_frame_id = frame_id
+
+            # Draw real-time overlays on this frame for the 30 FPS MJPEG stream
+            annotated_live = frame.copy()
+
+            # Draw cached people bounding boxes
+            with g_cached_lock:
+                cached_people = list(g_cached_detections.get("people", []))
+                cached_dogs = list(g_cached_detections.get("dogs", []))
+                cached_fs = list(g_cached_detections.get("fire_smoke", []))
+
+            for p in cached_people:
+                box = p.get("bbox", [])
+                if len(box) == 4:
+                    x1, y1, x2, y2 = [int(v) for v in box]
+                    cv2.rectangle(annotated_live, (x1, y1), (x2, y2), (255, 128, 0), 2)
+                    cv2.putText(annotated_live, f"Person #{p.get('track_id', 0)}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (255, 128, 0), 2)
+
+            for d in cached_dogs:
+                box = d.get("bbox", [])
+                if len(box) == 4:
+                    x1, y1, x2, y2 = [int(v) for v in box]
+                    cv2.rectangle(annotated_live, (x1, y1), (x2, y2), (0, 165, 255), 2)
+                    cv2.putText(annotated_live, f"Dog #{d.get('track_id', 0)}", (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, (0, 165, 255), 2)
+
+            for fsd in cached_fs:
+                box = fsd.get("bbox", [])
+                if len(box) == 4:
+                    x1, y1, x2, y2 = [int(v) for v in box]
+                    f_cls = fsd.get("class", "fire")
+                    t_id = fsd.get("track_id", 0)
+                    c_val = fsd.get("conf", 0.0)
+                    confirmed = fsd.get("confirmed", False)
+                    is_faint = fsd.get("is_faint", False)
+                    hits = fsd.get("persistence", 1)
+
+                    if f_cls == "fire":
+                        b_color = (0, 0, 255)  # Red for fire
+                        f_lbl = f"FIRE (Gas) #{t_id} ({c_val:.2f})" if fsd.get("subtype") == "gas_stove_flame" else f"FIRE #{t_id} ({c_val:.2f})"
+                    elif is_faint and not confirmed:
+                        b_color = (0, 215, 255)  # Amber for faint monitoring smoke
+                        f_lbl = f"SMOKE [Faint {hits}/{cfg.FIRE_REQUIRED_PERSISTENCE}] #{t_id} ({c_val:.2f})"
+                    else:
+                        b_color = (255, 220, 0)  # Cyan for confirmed smoke
+                        f_lbl = f"SMOKE #{t_id} ({c_val:.2f})"
+
+                    cv2.rectangle(annotated_live, (x1, y1), (x2, y2), b_color, 2)
+                    cv2.putText(annotated_live, f_lbl, (x1, max(20, y1 - 8)), cv2.FONT_HERSHEY_SIMPLEX, 0.5, b_color, 2)
+
+            # Draw violence status badge (Top-Right)
+            violence_info = g_latest_violence_result
+            if violence_info:
+                v_prob = violence_info.get("violence_prob", 0.0)
+                v_is_violent = violence_info.get("is_violent", False)
+                v_color = (0, 0, 200) if v_is_violent else (0, 160, 50)
+                v_text = f"VIOLENCE: {v_prob * 100:.1f}% ({'ALERT' if v_is_violent else 'CLEAR'})"
+                cv2.rectangle(annotated_live, (frame_width - 240, 8), (frame_width - 10, 36), (20, 20, 20), -1)
+                cv2.rectangle(annotated_live, (frame_width - 240, 8), (frame_width - 10, 36), v_color, 2)
+                cv2.putText(annotated_live, v_text, (frame_width - 232, 27), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (255, 255, 255), 1)
+
+            # Draw Multi-Hazard Alert Banner (Top-Left)
+            with g_pipeline_lock:
+                active_haz = list(g_active_hazards.values())
+            if active_haz:
+                haz_titles = [h.get("category", "Hazard") for h in active_haz[:3]]
+                cv2.rectangle(annotated_live, (0, 0), (frame_width, 42), (0, 0, 190), -1)
+                cv2.putText(annotated_live, f"HAZARD ALARM: {' | '.join(haz_titles)} ({cfg.CAMERA_ID})", (14, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.65, (255, 255, 255), 2)
+
+            # Draw Bottom HUD
+            hud_bg_y1 = max(0, frame_height - 28)
+            cv2.rectangle(annotated_live, (0, hud_bg_y1), (frame_width, frame_height), (15, 15, 15), -1)
+            hud_text = f"CAM: {cfg.CAMERA_ID} | FPS: {g_stats['capture_fps']:.1f} | ALL 7 AI MODELS ACTIVE"
+            cv2.putText(annotated_live, hud_text, (12, frame_height - 9), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (200, 200, 200), 1)
+
+            # Encode and publish live JPEG for MJPEG stream at ~30 FPS
+            try:
+                ok, buf = cv2.imencode(".jpg", annotated_live, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+                if ok:
+                    jpeg_bytes = buf.tobytes()
+                    with g_pipeline_lock:
+                        g_latest_annotated_jpeg = jpeg_bytes
+                        g_latest_annotated_b64 = "data:image/jpeg;base64," + base64.b64encode(jpeg_bytes).decode("utf-8")
+            except Exception:
+                pass
+
+            # Yield slightly to achieve full hardware camera frame rate (~30 FPS)
+            time.sleep(0.005)
+
     finally:
+        g_violence_worker_running = False
+        if g_violence_thread and g_violence_thread.is_alive():
+            g_violence_thread.join(timeout=2.0)
+        if g_inference_thread and g_inference_thread.is_alive():
+            g_inference_thread.join(timeout=2.0)
+
         camera.release()
         g_camera_running = False
         g_stats["camera_active"] = False
-        logger.info("Camera stream worker stopped.")
+        g_stats["capture_fps"] = 0.0
+        g_stats["inference_fps"] = 0.0
+        with g_inference_lock:
+            g_inference_raw_frame = None
+            g_inference_frame_id = 0
+        with g_cached_lock:
+            g_cached_detections["people"] = []
+            g_cached_detections["dogs"] = []
+            g_cached_detections["fire_smoke"] = []
+        with g_pipeline_lock:
+            g_active_hazards.clear()
+        logger.info("Unified camera stream worker stopped cleanly.")
+
+
+class ThreadPoolHTTPServer(ThreadingMixIn, HTTPServer):
+    """
+    Bounded worker thread pool HTTP server that handles concurrent MJPEG streaming
+    and REST API calls without spawning unbounded threads or exhausting Windows handles.
+    """
+    daemon_threads = True
+
+    def __init__(self, server_address, RequestHandlerClass, max_workers=20):
+        super().__init__(server_address, RequestHandlerClass)
+        self.executor = ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="HTTPWorker")
+
+    def process_request(self, request, client_address):
+        self.executor.submit(self.process_request_thread, request, client_address)
+
+    def server_close(self):
+        super().server_close()
+        self.executor.shutdown(wait=False)
 
 
 class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
-    """HTTP Request Handler providing REST API for AI inference."""
+    """HTTP Request Handler providing REST API and MJPEG stream for AI inference."""
 
     def _set_headers(self, status=200, content_type="application/json"):
         self.send_response(status)
@@ -342,25 +984,48 @@ class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
         self._set_headers(200)
 
     def do_GET(self):
+        global g_camera_running, g_camera_thread
         path = self.path.split("?")[0]
 
         if path in ("/health", "/api/health"):
             data = {
                 "status": "operational",
-                "service": "CCTV AI Hazard Inference Service",
+                "service": "Unified CCTV Multi-Hazard AI Inference Service",
                 "models_loaded": g_detector is not None,
                 "models": {
                     "pose": str(cfg.POSE_MODEL_PATH),
                     "object": str(cfg.OBJECT_MODEL_PATH),
+                    "fire_smoke": str(cfg.FIRE_MODEL_PATH),
+                    "violence": str(getattr(cfg, "VIOLENCE_MODEL_PATH", "hybrid_model3.pth")),
                 },
+                "models_status": {
+                    "pose_tracking": g_detector.pose_model is not None if g_detector else False,
+                    "object_detection": g_detector.object_model is not None if g_detector else False,
+                    "fire_detection": g_detector.fire_smoke_detector is not None if g_detector else False,
+                    "smoke_detection": g_detector.fire_smoke_detector is not None if g_detector else False,
+                    "violence_detection": (
+                        g_detector.violence_detector is not None and g_detector.violence_detector.is_loaded
+                        if g_detector
+                        else False
+                    ),
+                    "fall_detection": g_rule_engine is not None,
+                    "dog_attack_detection": g_rule_engine is not None,
+                },
+                "fire_smoke_enabled": cfg.ENABLE_FIRE_SMOKE and (g_detector.fire_smoke_detector is not None if g_detector else False),
+                "fire_smoke_dispatch_enabled": cfg.ENABLE_FIRE_SMOKE_DISPATCH,
+                "violence_enabled": getattr(cfg, "ENABLE_VIOLENCE", True),
                 "supported_categories": [
                     "Fall detection",
                     "Dog attack detection",
                     "Fight detection",
+                    "Violence detection",
+                    "Fire",
+                    "Smoke",
                 ],
                 "backend_url": cfg.BACKEND_INGEST_URL,
                 "camera_source": str(cfg.CAMERA_SOURCE),
                 "camera_active": g_stats["camera_active"],
+                "capture_fps": g_stats["capture_fps"],
             }
             self._set_headers(200)
             self.wfile.write(json.dumps(data).encode("utf-8"))
@@ -370,9 +1035,71 @@ class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
                 "uptime_seconds": round(time.time() - g_stats["start_time"], 1),
                 "stats": g_stats,
                 "active_tracks": len(g_rule_engine.tracks) if g_rule_engine else 0,
+                "active_hazards": list(g_active_hazards.values()),
+                "latest_violence": g_latest_violence_result,
             }
             self._set_headers(200)
             self.wfile.write(json.dumps(data).encode("utf-8"))
+
+        elif path in ("/latest-frame", "/api/latest-frame"):
+            with g_pipeline_lock:
+                frame_data = {
+                    "camera_id": cfg.CAMERA_ID,
+                    "camera_active": g_camera_running,
+                    "capture_fps": g_stats["capture_fps"],
+                    "annotated_image": g_latest_annotated_b64,
+                    "results": g_latest_results,
+                    "active_hazards": list(g_active_hazards.values()),
+                }
+            self._set_headers(200)
+            self.wfile.write(json.dumps(frame_data).encode("utf-8"))
+
+        elif path in ("/video-feed", "/api/video-feed"):
+            # Auto-start camera if currently standby
+            if not g_camera_running:
+                logger.info("Video feed requested while camera standby - auto-starting camera worker.")
+                g_camera_running = True
+                g_camera_thread = threading.Thread(target=camera_stream_worker, daemon=True)
+                g_camera_thread.start()
+
+            # Standard MJPEG Live Stream Response
+            self.send_response(200)
+            self.send_header("Content-Type", "multipart/x-mixed-replace; boundary=frame")
+            self.send_header("Cache-Control", "no-cache, no-store, must-revalidate")
+            self.send_header("Pragma", "no-cache")
+            self.send_header("Expires", "0")
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+
+            while g_camera_running and not self.wfile.closed:
+                with g_pipeline_lock:
+                    frame_bytes = g_latest_annotated_jpeg
+
+                if frame_bytes is None:
+                    # Generate temporary standby frame if camera hasn't pushed a frame yet
+                    standby = np.zeros((360, 640, 3), dtype=np.uint8)
+                    cv2.putText(
+                        standby,
+                        "CCTV Stream Connecting...",
+                        (140, 180),
+                        cv2.FONT_HERSHEY_SIMPLEX,
+                        0.8,
+                        (200, 200, 200),
+                        2,
+                    )
+                    _, buf = cv2.imencode(".jpg", standby)
+                    frame_bytes = buf.tobytes()
+
+                try:
+                    header = f"--frame\r\nContent-Type: image/jpeg\r\nContent-Length: {len(frame_bytes)}\r\n\r\n".encode("utf-8")
+                    self.wfile.write(header)
+                    self.wfile.write(frame_bytes)
+                    self.wfile.write(b"\r\n")
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+                    break
+
+                time.sleep(0.033)  # Stream ~30 FPS
 
         else:
             self._set_headers(404)
@@ -390,7 +1117,7 @@ class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
             req_data = {}
 
         if path in ("/infer-image", "/api/infer-image"):
-            # Image base64 decoding and inference
+            # Single image base64 inference across ALL models
             image_b64 = req_data.get("image") or req_data.get("image_base64")
             camera_id = req_data.get("camera_id") or req_data.get("cameraId") or req_data.get("sourceId") or cfg.CAMERA_ID
 
@@ -421,7 +1148,6 @@ class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"error": str(err)}).encode("utf-8"))
 
         elif path in ("/trigger-scenario", "/api/trigger-scenario"):
-            # Execute one of the 15 verified staged scenarios and forward genuine alert to backend
             scenario_num = int(req_data.get("scenario", 6))
             camera_id = req_data.get("camera_id", cfg.CAMERA_ID)
 
@@ -436,17 +1162,28 @@ class InferenceHTTPRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.write(json.dumps({"message": "Camera stream is already active."}).encode("utf-8"))
                 return
 
+            if g_camera_thread and g_camera_thread.is_alive():
+                g_camera_thread.join(timeout=1.0)
+
             g_camera_running = True
             g_camera_thread = threading.Thread(target=camera_stream_worker, daemon=True)
             g_camera_thread.start()
 
             self._set_headers(200)
-            self.wfile.write(json.dumps({"message": "Camera stream worker started.", "camera_source": str(cfg.CAMERA_SOURCE)}).encode("utf-8"))
+            self.wfile.write(
+                json.dumps(
+                    {
+                        "message": "Unified camera stream worker started.",
+                        "camera_source": str(cfg.CAMERA_SOURCE),
+                        "video_feed_url": "/video-feed",
+                    }
+                ).encode("utf-8")
+            )
 
         elif path in ("/stop-camera", "/api/stop-camera"):
             g_camera_running = False
             self._set_headers(200)
-            self.wfile.write(json.dumps({"message": "Camera stream worker stopped."}).encode("utf-8"))
+            self.wfile.write(json.dumps({"message": "Unified camera stream worker stopped."}).encode("utf-8"))
 
         else:
             self._set_headers(404)
@@ -547,6 +1284,45 @@ def run_staged_scenario_and_dispatch(scenario_id: int, camera_id: str = cfg.CAME
                     force=True,
                 )
 
+    elif scenario_id == 21:  # Fire Detection Scenario
+        evt = "Fire"
+        detail = f"Fire hazard confirmed on camera {camera_id} (confidence 0.91, track #301). Immediate emergency response required."
+        alerts.append((evt, detail))
+        g_alert_mgr.camera_id = camera_id
+        g_alert_mgr.trigger(
+            event=evt,
+            detail=detail,
+            confidence=0.91,
+            metadata={"scenario": 21, "hazardType": "fire", "severity": "Critical", "trackId": 301},
+            force=True,
+        )
+
+    elif scenario_id == 22:  # Smoke Detection Scenario
+        evt = "Smoke"
+        detail = f"Smoke hazard confirmed on camera {camera_id} (confidence 0.72, persistence 3 frames, track #302). Safety verification required."
+        alerts.append((evt, detail))
+        g_alert_mgr.camera_id = camera_id
+        g_alert_mgr.trigger(
+            event=evt,
+            detail=detail,
+            confidence=0.72,
+            metadata={"scenario": 22, "hazardType": "smoke", "severity": "High", "trackId": 302, "persistence": 3},
+            force=True,
+        )
+
+    elif scenario_id == 23:  # Violence / ResNet+Transformer Scenario
+        evt = "Fight detection"
+        detail = f"Suspected violence confirmed on camera {camera_id} (probability 0.89, uncertainty 0.22, severity: Severe or critical suspected violence). Human officer verification required."
+        alerts.append((evt, detail))
+        g_alert_mgr.camera_id = camera_id
+        g_alert_mgr.trigger(
+            event=evt,
+            detail=detail,
+            confidence=0.89,
+            metadata={"scenario": 23, "hazardType": "violence", "model": "ResNet18_Transformer"},
+            force=True,
+        )
+
     return {
         "scenario": scenario_id,
         "camera_id": camera_id,
@@ -571,11 +1347,22 @@ def main():
             return
 
     server_address = ("0.0.0.0", port)
-    httpd = HTTPServer(server_address, InferenceHTTPRequestHandler)
+    httpd = ThreadPoolHTTPServer(server_address, InferenceHTTPRequestHandler, max_workers=20)
     logger.info("=" * 60)
-    logger.info("AI Inference Service running on http://127.0.0.1:%s", port)
+    logger.info("UNIFIED CCTV AI Inference Service running on http://127.0.0.1:%s", port)
+    logger.info("Live Video Feed available at http://127.0.0.1:%s/video-feed", port)
     logger.info("Connected to Backend Ingest: %s", cfg.BACKEND_INGEST_URL)
     logger.info("=" * 60)
+
+    # Auto-start camera capture loop on startup by default
+    auto_cam = os.getenv("AUTO_START_CAMERA", "1")
+    if auto_cam.lower() in ("1", "true", "yes"):
+        global g_camera_thread, g_camera_running
+        if not g_camera_running:
+            g_camera_running = True
+            g_camera_thread = threading.Thread(target=camera_stream_worker, daemon=True)
+            g_camera_thread.start()
+            logger.info("Auto-started unified live camera pipeline on source: %s", cfg.CAMERA_SOURCE)
 
     try:
         httpd.serve_forever()

@@ -5,9 +5,9 @@ import {
   Legend, ResponsiveContainer,
 } from 'recharts'
 import {
-  TrendingUp, TrendingDown, Clock, CheckCircle2, AlertTriangle,
+  TrendingUp, Clock, CheckCircle2, AlertTriangle,
   Users, ShieldCheck, RefreshCw, Filter, Award, BarChart3,
-  Activity, Target, Minus,
+  Activity, Target,
 } from 'lucide-react'
 import { analyticsAPI } from '../services/api'
 
@@ -73,7 +73,7 @@ function TooltipBox({ active, payload, label }) {
   )
 }
 
-export default function AnalyticsDashboard({ currentUser }) {
+export default function AnalyticsDashboard() {
   const [range, setRange] = useState('30')
   const [overview, setOverview] = useState(null)
   const [roles, setRoles] = useState([])

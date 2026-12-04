@@ -38,6 +38,7 @@ class AlertManager:
         detail: str,
         confidence: float = 0.85,
         metadata: Optional[Dict[str, Any]] = None,
+        severity: Optional[str] = None,
     ):
         """Sends genuine detection to Node.js backend ingestion endpoint."""
         if not self.backend_url or not self.api_key:
@@ -51,6 +52,8 @@ class AlertManager:
             "details": detail,
             "metadata": metadata or {},
         }
+        if severity:
+            payload["severity"] = severity
 
         try:
             req_data = json.dumps(payload).encode("utf-8")
@@ -79,6 +82,7 @@ class AlertManager:
         confidence: float = 0.85,
         metadata: Optional[Dict[str, Any]] = None,
         force: bool = False,
+        severity: Optional[str] = None,
     ) -> bool:
         """
         Triggers an alert if cooldown period has elapsed (or if force=True).
@@ -108,6 +112,7 @@ class AlertManager:
             logger.error("Failed to write to alert log: %s", err)
 
         # Forward genuine alert to Node.js backend
-        self._dispatch_to_backend(event, detail, confidence=confidence, metadata=metadata)
+        resolved_severity = severity or (metadata.get("severity") if isinstance(metadata, dict) else None)
+        self._dispatch_to_backend(event, detail, confidence=confidence, metadata=metadata, severity=resolved_severity)
 
         return True

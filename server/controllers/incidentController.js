@@ -173,6 +173,18 @@ export async function createIncident(req, res, next) {
       notes: notes || `Reported by ${user.name} (${user.role})`,
     })
 
+    // Generate persistent in-app notification & broadcast
+    try {
+      const { createNotificationFromIncident } = await import('../services/notificationService.js')
+      await createNotificationFromIncident(incident, {
+        cameraId: sensor || '',
+        confidence: null,
+        metadata: { source: incident.source },
+      })
+    } catch (notifErr) {
+      console.warn('Manual incident notification notice:', notifErr.message)
+    }
+
     return successResponse(res, {
       statusCode: 201,
       message: `Incident ${incident.incidentId} registered successfully.`,

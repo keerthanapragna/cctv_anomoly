@@ -18,9 +18,14 @@ export default function CategoryDistribution({ incidents, subtitle = 'Distributi
       color: 'bg-red-600',
     },
     {
-      label: 'Fire / Smoke',
-      count: incidents.filter((i) => i.type === 'Fire / Smoke').length,
-      color: 'bg-[#a94064]',
+      label: 'Fire',
+      count: incidents.filter((i) => i.type === 'Fire').length,
+      color: 'bg-rose-600',
+    },
+    {
+      label: 'Smoke',
+      count: incidents.filter((i) => i.type === 'Smoke').length,
+      color: 'bg-amber-600',
     },
     {
       label: 'Human safety',

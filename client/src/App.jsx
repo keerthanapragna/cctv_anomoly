@@ -1,6 +1,5 @@
 import { useState, useEffect } from 'react'
 import {
-  Bell,
   CheckCircle2,
   ChevronDown,
   Clock3,
@@ -18,15 +17,15 @@ import {
   Camera,
   RefreshCw,
   Zap,
-  Play,
   Upload,
   Video,
   VideoOff,
+  ExternalLink,
 } from 'lucide-react'
 
 import { DEMO_ACCOUNTS } from './data/mockData'
 import { ROLE_CONFIGS } from './utils/roleConfig'
-import { authAPI, incidentAPI, userAPI, sensorAPI, directiveAPI, aiAPI, analyticsAPI } from './services/api'
+import { authAPI, incidentAPI, userAPI, sensorAPI, directiveAPI, aiAPI, notificationAPI } from './services/api'
 import MetricCard from './components/MetricCard'
 import IncidentTable from './components/IncidentTable'
 import CategoryDistribution from './components/CategoryDistribution'
@@ -36,6 +35,9 @@ import ImageInferenceModal from './components/ImageInferenceModal'
 import LoginScreen from './components/LoginScreen'
 import AnalyticsDashboard from './components/AnalyticsDashboard'
 import LiveViolenceMonitor from './components/LiveViolenceMonitor'
+import NotificationPanel from './components/NotificationPanel'
+import NotificationToast from './components/NotificationToast'
+import IncidentDetailModal from './components/IncidentDetailModal'
 
 function normalizeIncident(inc) {
   return {
@@ -96,12 +98,16 @@ export default function App() {
   const [dataSource, setDataSource] = useState('Connecting...')
   const [liveDetection, setLiveDetection] = useState(null)
   const [sseConnected, setSseConnected] = useState(false)
-  const [aiSubsystemStatus, setAiSubsystemStatus] = useState(null)
   const [testingScenario, setTestingScenario] = useState(false)
   const [imageModalOpen, setImageModalOpen] = useState(false)
   const [analyzingImage, setAnalyzingImage] = useState(false)
   const [inferenceResult, setInferenceResult] = useState(null)
   const [cameraStreaming, setCameraStreaming] = useState(false)
+  const [notifications, setNotifications] = useState([])
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0)
+  const [selectedIncidentDetail, setSelectedIncidentDetail] = useState(null)
+  const [incidentDetailModalOpen, setIncidentDetailModalOpen] = useState(false)
+  const [toastNotification, setToastNotification] = useState(null)
 
   const loadDashboardData = async () => {
     setLoading(true)
@@ -156,14 +162,22 @@ export default function App() {
       // 5. Query AI Hazard Detection Subsystem status
       try {
         const aiStatusRes = await aiAPI.getStatus()
-        if (aiStatusRes?.data) {
-          setAiSubsystemStatus(aiStatusRes.data)
-          if (aiStatusRes.data.lastEvent) {
-            setLiveDetection(aiStatusRes.data.lastEvent)
-          }
+        if (aiStatusRes?.data?.lastEvent) {
+          setLiveDetection(aiStatusRes.data.lastEvent)
         }
       } catch (aiErr) {
         console.warn('AI subsystem status query:', aiErr.message)
+      }
+
+      // 6. Fetch in-app notifications
+      try {
+        const notifRes = await notificationAPI.list({ limit: 50 })
+        if (notifRes?.data?.notifications) {
+          setNotifications(notifRes.data.notifications)
+          setUnreadNotificationCount(notifRes.data.unreadCount || 0)
+        }
+      } catch (nErr) {
+        console.warn('Notifications fetch notice:', nErr.message)
       }
 
       setDataSource('API (Live Database)')
@@ -217,7 +231,7 @@ export default function App() {
 
       eventSource.addEventListener('incident_created', (e) => {
         try {
-          const incData = JSON.parse(e.data)
+          JSON.parse(e.data)
           // Silently refresh incident list to display the newly saved incident immediately
           incidentAPI.list().then((res) => {
             if (res?.data?.incidents) {
@@ -226,6 +240,33 @@ export default function App() {
           })
         } catch (parseErr) {
           console.error('Failed to parse incident_created SSE event:', parseErr)
+        }
+      })
+
+      // Real-time In-App Incident Notification Stream
+      eventSource.addEventListener('notification', (e) => {
+        try {
+          const notifData = JSON.parse(e.data)
+          setNotifications((prev) => {
+            const exists = prev.some(
+              (n) =>
+                n.notificationId === notifData.notificationId ||
+                n.incidentId === notifData.incidentId
+            )
+            if (exists) return prev
+            return [notifData, ...prev]
+          })
+          setUnreadNotificationCount((prev) => prev + 1)
+          setToastNotification(notifData)
+
+          // Also refresh incident list
+          incidentAPI.list().then((res) => {
+            if (res?.data?.incidents) {
+              setAllIncidents(res.data.incidents.map(normalizeIncident))
+            }
+          })
+        } catch (parseErr) {
+          console.error('Failed to parse notification SSE event:', parseErr)
         }
       })
 
@@ -242,6 +283,58 @@ export default function App() {
       }
     }
   }, [currentUser])
+
+  // In-App Notification Operations
+  const handleMarkNotificationAsRead = async (id) => {
+    try {
+      await notificationAPI.markAsRead(id)
+      setNotifications((prev) =>
+        prev.map((n) =>
+          n.notificationId === id || n._id === id || n.incidentId === id
+            ? { ...n, isRead: true }
+            : n
+        )
+      )
+      setUnreadNotificationCount((prev) => Math.max(0, prev - 1))
+    } catch (err) {
+      console.warn('Failed to mark notification as read:', err.message)
+    }
+  }
+
+  const handleMarkAllNotificationsAsRead = async () => {
+    try {
+      await notificationAPI.markAllAsRead()
+      setNotifications((prev) => prev.map((n) => ({ ...n, isRead: true })))
+      setUnreadNotificationCount(0)
+    } catch (err) {
+      console.warn('Failed to mark all notifications as read:', err.message)
+    }
+  }
+
+  const handleSelectNotification = (notif) => {
+    if (!notif) return
+    const matched = allIncidents.find((i) => i.id === notif.incidentId)
+    if (matched) {
+      setSelectedIncidentDetail(matched)
+    } else {
+      setSelectedIncidentDetail({
+        id: notif.incidentId,
+        title: notif.title,
+        type: notif.hazardCategory,
+        severity: notif.severity,
+        location: notif.location,
+        sensor: notif.cameraId,
+        time: new Date(notif.detectedAt || notif.createdAt).toLocaleTimeString([], {
+          hour: '2-digit',
+          minute: '2-digit',
+        }),
+        status: 'New',
+        description: notif.description,
+        confidence: notif.confidence,
+      })
+    }
+    setIncidentDetailModalOpen(true)
+  }
 
   // Trigger real staged test scenario through Python inference pipeline & backend
   async function handleTriggerAiTest(scenarioId) {
@@ -686,17 +779,14 @@ export default function App() {
                 <span className="hidden sm:inline">{loading ? 'Syncing...' : 'Sync API'}</span>
               </button>
 
-              <button
-                type="button"
-                aria-label="Notifications"
-                title="Notifications"
-                className="relative rounded-xl border border-slate-200 p-2 text-slate-600 hover:bg-slate-50"
-              >
-                <Bell size={18} />
-                {criticalCount > 0 && (
-                  <span className="absolute right-2 top-2 h-2 w-2 rounded-full bg-[#a94064]" />
-                )}
-              </button>
+              {/* In-App Incident Notification Bell & Panel */}
+              <NotificationPanel
+                notifications={notifications}
+                unreadCount={unreadNotificationCount}
+                onMarkAsRead={handleMarkNotificationAsRead}
+                onMarkAllAsRead={handleMarkAllNotificationsAsRead}
+                onSelectNotification={handleSelectNotification}
+              />
 
               {/* Quick Switch Role Dropdown */}
               <div className="relative">
@@ -911,15 +1001,15 @@ export default function App() {
 
                     {/* Quick Simulation / Pipeline Verification Controls */}
                     <div className="flex flex-wrap items-center gap-2">
-                      {/* Live Camera Violence Monitor Link */}
+                      {/* Unified Live Camera Monitor Link */}
                       <button
                         type="button"
                         onClick={() => setActivePage('Violence AI & Live Camera')}
                         className="inline-flex items-center gap-1.5 rounded-xl border border-[#a94064]/30 bg-[#a94064]/10 px-3 py-2 text-xs font-bold text-[#a94064] hover:bg-[#a94064] hover:text-white transition"
-                        title="Open Live Camera & CCTV Violence Detection Monitor"
+                        title="Open Unified Live Camera & Multi-Hazard Detection Monitor"
                       >
                         <Camera size={14} />
-                        <span>Live Violence Monitor</span>
+                        <span>Unified Live Camera</span>
                       </button>
 
                       {/* Image Upload Input */}
@@ -996,6 +1086,36 @@ export default function App() {
                       </button>
                     </div>
                   </div>
+
+                  {/* Live Stream Viewport Preview (when camera is active) */}
+                  {cameraStreaming && (
+                    <div className="mt-5 rounded-2xl overflow-hidden border border-slate-900 bg-slate-950 shadow-xl">
+                      <div className="flex items-center justify-between bg-slate-900/95 px-4 py-2.5 text-white border-b border-white/10">
+                        <div className="flex items-center gap-2">
+                          <span className="h-2.5 w-2.5 rounded-full bg-rose-500 animate-pulse" />
+                          <span className="text-xs font-bold">Unified Live CCTV AI Feed</span>
+                          <span className="rounded bg-rose-500/20 px-2 py-0.5 text-[10px] font-semibold text-rose-300">
+                            All 7 Models Active
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => setActivePage('Violence AI & Live Camera')}
+                          className="flex items-center gap-1.5 text-xs font-bold text-rose-400 hover:text-rose-300 transition"
+                        >
+                          <span>Open Full Monitor</span>
+                          <ExternalLink size={13} />
+                        </button>
+                      </div>
+                      <div className="relative aspect-video max-h-[380px] w-full flex items-center justify-center bg-black">
+                        <img
+                          src={aiAPI.getVideoFeedUrl()}
+                          alt="Live CCTV Feed"
+                          className="h-full w-full object-contain"
+                        />
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 {/* Role-Specific Metric Cards */}
@@ -1626,6 +1746,23 @@ export default function App() {
         isOpen={imageModalOpen}
         onClose={() => setImageModalOpen(false)}
         result={inferenceResult}
+      />
+
+      {/* Floating In-App Incident Notification Toast */}
+      <NotificationToast
+        notification={toastNotification}
+        onClose={() => setToastNotification(null)}
+        onViewIncident={(notif) => handleSelectNotification(notif)}
+      />
+
+      {/* Incident Detail Modal */}
+      <IncidentDetailModal
+        isOpen={incidentDetailModalOpen}
+        incident={selectedIncidentDetail}
+        currentUser={currentUser}
+        onClose={() => setIncidentDetailModalOpen(false)}
+        onUpdateStatus={handleUpdateStatus}
+        onEscalate={handleEscalate}
       />
     </div>
   )
